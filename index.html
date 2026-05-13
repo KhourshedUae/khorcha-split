@@ -1,0 +1,1480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#4f46e5" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Khorcha Split" />
+  <title>Khorcha Split — Group Meal Expense Tracker</title>
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8D%B4%3C/text%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    html, body, #root { height: 100%; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      overscroll-behavior-y: contain;
+    }
+    input[type="number"]::-webkit-outer-spin-button,
+    input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    input[type="number"] { -moz-appearance: textfield; }
+    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+    .safe-top { padding-top: env(safe-area-inset-top); }
+    .scroll-area { -webkit-overflow-scrolling: touch; }
+    @keyframes slideUp { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .anim-in { animation: slideUp .25s ease-out; }
+    @keyframes toastIn { from { opacity:0; transform: translateY(20px); } to { opacity:1; transform: translateY(0); } }
+    .toast-anim { animation: toastIn .25s ease-out; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spin { animation: spin 1s linear infinite; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+  <div id="root"></div>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+    /* ========================================================
+       STORAGE & DATA LAYER
+       ======================================================== */
+    const STORAGE_KEY   = "dinesplit_v2";
+    const CONFIG_KEY    = "dinesplit_config_v2";
+
+    const emptyBank = () => ({ bankName: "", accountHolder: "", accountNumber: "", iban: "", phone: "", notes: "" });
+
+    const defaultPeople = [
+      { id: "p1", name: "Khourshed", email: "", active: true, bankDetails: emptyBank(), photo: null },
+      { id: "p2", name: "Mizan",     email: "", active: true, bankDetails: emptyBank(), photo: null },
+      { id: "p3", name: "Iqbal",     email: "", active: true, bankDetails: emptyBank(), photo: null },
+      { id: "p4", name: "Raghib",    email: "", active: true, bankDetails: emptyBank(), photo: null },
+    ];
+    const defaultData = {
+      people: defaultPeople,
+      expenses: [],
+      settings: { currency: "AED", currencySymbol: "AED" },
+    };
+    const defaultConfig = { useSupabase: false, supabaseUrl: "", supabaseKey: "" };
+
+    function loadLocal()  { try { const r = localStorage.getItem(STORAGE_KEY);  return r ? { ...defaultData, ...JSON.parse(r) } : defaultData; } catch { return defaultData; } }
+    function saveLocal(d) { localStorage.setItem(STORAGE_KEY, JSON.stringify(d)); }
+    function loadConfig() { try { const r = localStorage.getItem(CONFIG_KEY);   return r ? { ...defaultConfig, ...JSON.parse(r) } : defaultConfig; } catch { return defaultConfig; } }
+    function saveConfig(c){ localStorage.setItem(CONFIG_KEY, JSON.stringify(c)); }
+
+    /* ============ Supabase client ============ */
+    let _sbClient = null;
+    function getSupabaseClient(cfg) {
+      if (!cfg?.supabaseUrl || !cfg?.supabaseKey) return null;
+      if (!window.supabase) return null;
+      if (!_sbClient || _sbClient._ksUrl !== cfg.supabaseUrl) {
+        _sbClient = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseKey);
+        _sbClient._ksUrl = cfg.supabaseUrl;
+      }
+      return _sbClient;
+    }
+
+    async function loadFromSupabase(client) {
+      const [{ data: people, error: pe }, { data: expenses, error: ee }] = await Promise.all([
+        client.from("people").select("*").order("created_at"),
+        client.from("expenses").select(`
+          id, date, meal_type, total_amount, note, created_at,
+          expense_participants ( person_id ),
+          expense_payments ( person_id, amount )
+        `).order("date").order("created_at"),
+      ]);
+      if (pe) throw pe;
+      if (ee) throw ee;
+      return {
+        people: people.map(p => ({
+          id: p.id, name: p.name, email: p.email || "", active: p.active,
+          bankDetails: p.bank_details || emptyBank(),
+          photo: p.photo || null,
+        })),
+        expenses: expenses.map(e => ({
+          id: e.id, date: e.date, mealType: e.meal_type,
+          totalAmount: parseFloat(e.total_amount), note: e.note || "",
+          createdAt: e.created_at,
+          participantIds: (e.expense_participants || []).map(x => x.person_id),
+          payments: (e.expense_payments || []).map(x => ({ personId: x.person_id, amount: parseFloat(x.amount) })),
+        })),
+        settings: defaultData.settings,
+      };
+    }
+
+    async function upsertPerson(client, p) {
+      const { error } = await client.from("people").upsert({
+        id: p.id, name: p.name, email: p.email || null, active: p.active,
+        bank_details: p.bankDetails || emptyBank(),
+        photo: p.photo || null,
+      });
+      if (error) throw error;
+    }
+    async function deletePersonRemote(client, id) { await client.from("people").delete().eq("id", id); }
+
+    async function upsertExpense(client, e) {
+      const { error: e1 } = await client.from("expenses").upsert({
+        id: e.id, date: e.date, meal_type: e.mealType, total_amount: e.totalAmount, note: e.note || null,
+      });
+      if (e1) throw e1;
+      await client.from("expense_participants").delete().eq("expense_id", e.id);
+      await client.from("expense_payments").delete().eq("expense_id", e.id);
+      if (e.participantIds.length) {
+        await client.from("expense_participants").insert(e.participantIds.map(pid => ({ expense_id: e.id, person_id: pid })));
+      }
+      if (e.payments.length) {
+        await client.from("expense_payments").insert(e.payments.map(p => ({ expense_id: e.id, person_id: p.personId, amount: p.amount })));
+      }
+    }
+    async function deleteExpenseRemote(client, id) { await client.from("expenses").delete().eq("id", id); }
+
+    /* ========================================================
+       UTILITY
+       ======================================================== */
+    const uid       = () => crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+    const fmtMoney  = (n, sym = "AED") => `${sym} ${(Math.round(n * 100) / 100).toFixed(2)}`;
+    const todayISO  = () => new Date().toISOString().slice(0, 10);
+    const monthKey  = d => d.slice(0, 7);
+    const emailsMatch = (a, b) => a && b && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+    function computeBalances(expenses, people) {
+      const bal = {};
+      people.forEach(p => (bal[p.id] = 0));
+      expenses.forEach(e => {
+        const n = e.participantIds.length;
+        if (!n) return;
+        const share = e.totalAmount / n;
+        e.participantIds.forEach(pid => { bal[pid] = (bal[pid] || 0) - share; });
+        e.payments.forEach(pay => { bal[pay.personId] = (bal[pay.personId] || 0) + pay.amount; });
+      });
+      Object.keys(bal).forEach(k => (bal[k] = Math.round(bal[k] * 100) / 100));
+      return bal;
+    }
+    function computeSettlements(balance) {
+      const debtors = [], creditors = [];
+      Object.entries(balance).forEach(([pid, amt]) => {
+        if (amt < -0.009) debtors.push({ pid, amt: -amt });
+        else if (amt > 0.009) creditors.push({ pid, amt });
+      });
+      debtors.sort((a, b) => b.amt - a.amt);
+      creditors.sort((a, b) => b.amt - a.amt);
+      const tx = [];
+      let i = 0, j = 0;
+      while (i < debtors.length && j < creditors.length) {
+        const pay = Math.min(debtors[i].amt, creditors[j].amt);
+        tx.push({ from: debtors[i].pid, to: creditors[j].pid, amount: Math.round(pay * 100) / 100 });
+        debtors[i].amt -= pay; creditors[j].amt -= pay;
+        if (debtors[i].amt < 0.01) i++;
+        if (creditors[j].amt < 0.01) j++;
+      }
+      return tx;
+    }
+
+    /* ========================================================
+       ICONS
+       ======================================================== */
+    const Icon = ({ d, className = "w-5 h-5" }) => (
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>{d}</svg>
+    );
+    const Icons = {
+      Home:     <><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></>,
+      Plus:     <><path d="M12 5v14"/><path d="M5 12h14"/></>,
+      List:     <><line x1="8" x2="21" y1="6" y2="6"/><line x1="8" x2="21" y1="12" y2="12"/><line x1="8" x2="21" y1="18" y2="18"/><line x1="3" x2="3.01" y1="6" y2="6"/><line x1="3" x2="3.01" y1="12" y2="12"/><line x1="3" x2="3.01" y1="18" y2="18"/></>,
+      Settings: <><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></>,
+      Trash:    <><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></>,
+      Edit:     <><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></>,
+      ArrowRight:<><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></>,
+      Download: <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></>,
+      Upload:   <><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></>,
+      Share:    <><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" x2="15.42" y1="13.51" y2="17.49"/><line x1="15.41" x2="8.59" y1="6.51" y2="10.49"/></>,
+      Cloud:    <><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9z"/></>,
+      User:     <><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></>,
+      Refresh:  <><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></>,
+      Camera:   <><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></>,
+      LogOut:   <><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></>,
+      Mail:     <><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></>,
+      Lock:     <><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></>,
+      Check:    <><polyline points="20 6 9 17 4 12"/></>,
+    };
+
+    /* ========================================================
+       AVATAR
+       ======================================================== */
+    function Avatar({ person, size = "w-10 h-10", colorCls = "bg-indigo-100 text-indigo-700", ringCls = "" }) {
+      if (!person) return null;
+      if (person.photo) {
+        return (
+          <div className={`${size} rounded-full overflow-hidden shrink-0 ${ringCls}`}>
+            <img src={person.photo} alt={person.name} className="w-full h-full object-cover"/>
+          </div>
+        );
+      }
+      return (
+        <div className={`${size} rounded-full grid place-items-center font-semibold shrink-0 ${colorCls} ${ringCls}`}>
+          {person.name?.slice(0,1).toUpperCase() || "?"}
+        </div>
+      );
+    }
+
+    /* ========================================================
+       TOAST
+       ======================================================== */
+    const ToastContext = React.createContext({ show: () => {} });
+    function ToastProvider({ children }) {
+      const [toast, setToast] = useState(null);
+      const show = useCallback((msg, type = "info") => {
+        setToast({ msg, type });
+        setTimeout(() => setToast(null), 2800);
+      }, []);
+      return (
+        <ToastContext.Provider value={{ show }}>
+          {children}
+          {toast && (
+            <div className="fixed bottom-24 left-1/2 -translate-x-1/2 z-50 toast-anim pointer-events-none">
+              <div className={`px-4 py-2 rounded-full shadow-lg text-sm font-medium whitespace-nowrap ${
+                toast.type === "error"   ? "bg-rose-600 text-white" :
+                toast.type === "success" ? "bg-emerald-600 text-white" :
+                                           "bg-slate-900 text-white"
+              }`}>{toast.msg}</div>
+            </div>
+          )}
+        </ToastContext.Provider>
+      );
+    }
+    const useToast = () => React.useContext(ToastContext);
+
+    /* ========================================================
+       CHARTS
+       ======================================================== */
+    function ChartCanvas({ type, data, options, height = 200 }) {
+      const ref = useRef(null);
+      const chartRef = useRef(null);
+      useEffect(() => {
+        if (!ref.current) return;
+        if (chartRef.current) chartRef.current.destroy();
+        chartRef.current = new window.Chart(ref.current, { type, data, options });
+        return () => { if (chartRef.current) chartRef.current.destroy(); };
+      }, [type, JSON.stringify(data), JSON.stringify(options)]);
+      return <div style={{ height }}><canvas ref={ref}/></div>;
+    }
+
+    function ChartsSection({ data }) {
+      const { expenses, people, settings } = data;
+      const sym = settings.currencySymbol;
+      const monthly = useMemo(() => {
+        const map = {};
+        expenses.forEach(e => { const k = monthKey(e.date); map[k] = (map[k] || 0) + e.totalAmount; });
+        const keys = Object.keys(map).sort();
+        return { labels: keys, values: keys.map(k => map[k]) };
+      }, [expenses]);
+      const perPersonPaid = useMemo(() => {
+        const map = {};
+        expenses.forEach(e => e.payments.forEach(p => { map[p.personId] = (map[p.personId] || 0) + p.amount; }));
+        return people.map(p => ({ name: p.name, amount: map[p.id] || 0 })).filter(x => x.amount > 0);
+      }, [expenses, people]);
+      const mealBreakdown = useMemo(() => {
+        const map = {};
+        expenses.forEach(e => { map[e.mealType] = (map[e.mealType] || 0) + e.totalAmount; });
+        return Object.entries(map);
+      }, [expenses]);
+      if (!expenses.length) return (
+        <div className="bg-white rounded-2xl p-6 shadow-sm text-center text-slate-500 text-sm">Charts will appear once you add entries.</div>
+      );
+      const palette = ["#6366f1","#8b5cf6","#06b6d4","#10b981","#f59e0b","#ef4444","#ec4899","#84cc16"];
+      return (
+        <div className="space-y-4">
+          {monthly.values.length > 0 && (
+            <div className="bg-white rounded-2xl p-4 shadow-sm">
+              <h3 className="font-semibold text-slate-900 mb-3 text-sm">Monthly Spend</h3>
+              <ChartCanvas type="bar" height={180}
+                data={{ labels: monthly.labels, datasets: [{ label: sym, data: monthly.values, backgroundColor: "#6366f1", borderRadius: 8 }] }}
+                options={{ responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { ticks: { font: { size: 10 } } }, x: { ticks: { font: { size: 10 } } } } }}/>
+            </div>
+          )}
+          {perPersonPaid.length > 0 && (
+            <div className="bg-white rounded-2xl p-4 shadow-sm">
+              <h3 className="font-semibold text-slate-900 mb-3 text-sm">Total Paid Per Person</h3>
+              <ChartCanvas type="doughnut" height={200}
+                data={{ labels: perPersonPaid.map(x => x.name), datasets: [{ data: perPersonPaid.map(x => x.amount), backgroundColor: palette, borderWidth: 0 }] }}
+                options={{ responsive: true, maintainAspectRatio: false, plugins: { legend: { position: "right", labels: { font: { size: 11 }, boxWidth: 12 } } }, cutout: "60%" }}/>
+            </div>
+          )}
+          {mealBreakdown.length > 1 && (
+            <div className="bg-white rounded-2xl p-4 shadow-sm">
+              <h3 className="font-semibold text-slate-900 mb-3 text-sm">By Meal Type</h3>
+              <div className="space-y-1.5">
+                {mealBreakdown.map(([type, amt], i) => {
+                  const max = Math.max(...mealBreakdown.map(x => x[1]));
+                  return (
+                    <div key={type}>
+                      <div className="flex justify-between text-xs mb-0.5">
+                        <span className="text-slate-700 font-medium">{type}</span>
+                        <span className="text-slate-500">{fmtMoney(amt, sym)}</span>
+                      </div>
+                      <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                        <div className="h-full rounded-full" style={{ width: `${(amt/max)*100}%`, background: palette[i % palette.length] }}/>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    /* ========================================================
+       SPLASH SCREEN
+       ======================================================== */
+    function SplashScreen({ message = "Starting up…" }) {
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-indigo-600 to-violet-600 flex flex-col items-center justify-center text-white">
+          <div className="text-6xl mb-4">🍴</div>
+          <div className="text-2xl font-bold mb-3">Khorcha Split</div>
+          <div className="flex items-center gap-2 text-sm opacity-75">
+            <svg className="w-4 h-4 spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
+            </svg>
+            {message}
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       SETUP SCREEN  (first-time Supabase connection)
+       ======================================================== */
+    function SetupScreen({ onSetup }) {
+      const [url, setUrl] = useState("");
+      const [key, setKey] = useState("");
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState("");
+
+      async function handleConnect() {
+        const trimUrl = url.trim(), trimKey = key.trim();
+        if (!trimUrl || !trimKey) { setError("Please fill in both fields."); return; }
+        if (!trimUrl.startsWith("https://")) { setError("URL must start with https://"); return; }
+        setLoading(true); setError("");
+        try {
+          const client = window.supabase.createClient(trimUrl, trimKey);
+          const { error: testErr } = await client.from("people").select("id").limit(1);
+          if (testErr && !["PGRST116","42501","42P01"].includes(testErr.code)) throw testErr;
+          onSetup({ supabaseUrl: trimUrl, supabaseKey: trimKey });
+        } catch (err) {
+          setError("Could not connect. Double-check your URL and API key.");
+          setLoading(false);
+        }
+      }
+
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-indigo-600 to-violet-600 flex items-end sm:items-center justify-center p-4">
+          <div className="bg-white w-full sm:max-w-md sm:rounded-3xl rounded-t-3xl shadow-2xl overflow-hidden">
+            <div className="bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-8 text-white text-center">
+              <div className="text-5xl mb-3">🍴</div>
+              <h1 className="text-2xl font-bold">Khorcha Split</h1>
+              <p className="text-sm opacity-80 mt-1">Connect your database to get started</p>
+            </div>
+            <div className="p-6 space-y-4">
+              <div className="bg-indigo-50 rounded-xl p-3 text-xs text-indigo-800 leading-relaxed">
+                You need a free Supabase database for real-time sync across all devices.
+                See <b>SUPABASE_SETUP.md</b> in the repo for a step-by-step guide.
+              </div>
+              {error && <div className="p-3 rounded-xl bg-rose-50 text-rose-700 text-sm">{error}</div>}
+              <div>
+                <label className="text-xs font-medium text-slate-500">Supabase Project URL</label>
+                <input type="text" value={url} onChange={e => setUrl(e.target.value)}
+                  placeholder="https://xxxx.supabase.co"
+                  className="mt-1 w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-500">Anon (public) API Key</label>
+                <input type="text" value={key} onChange={e => setKey(e.target.value)}
+                  placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..."
+                  className="mt-1 w-full px-3 py-2.5 text-sm rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+              </div>
+              <button onClick={handleConnect} disabled={loading || !url || !key}
+                className="w-full py-3 rounded-xl bg-indigo-600 text-white font-semibold shadow-sm disabled:opacity-50 active:bg-indigo-700">
+                {loading ? "Connecting…" : "Connect & Continue"}
+              </button>
+              <div className="safe-bottom"/>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       LOGIN SCREEN
+       ======================================================== */
+    function LoginScreen({ config, onLogin }) {
+      const [email, setEmail] = useState("");
+      const [password, setPassword] = useState("");
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState("");
+
+      async function handleLogin() {
+        if (!email.trim() || !password) { setError("Please enter your email and password."); return; }
+        setLoading(true); setError("");
+        try {
+          const client = getSupabaseClient(config);
+          if (!client) throw new Error("Not connected to database");
+          const { data, error: err } = await client.auth.signInWithPassword({ email: email.trim().toLowerCase(), password });
+          if (err) throw err;
+          onLogin(data.user);
+        } catch (err) {
+          setError(
+            err.message?.includes("Invalid login") ? "Incorrect email or password. Try again." :
+            err.message || "Login failed. Please try again."
+          );
+          setLoading(false);
+        }
+      }
+
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-indigo-600 to-violet-600 flex items-end sm:items-center justify-center p-4">
+          <div className="bg-white w-full sm:max-w-md sm:rounded-3xl rounded-t-3xl shadow-2xl overflow-hidden">
+            <div className="bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-8 text-white text-center">
+              <div className="text-5xl mb-3">🍴</div>
+              <h1 className="text-2xl font-bold">Khorcha Split</h1>
+              <p className="text-sm opacity-80 mt-1">Sign in to continue</p>
+            </div>
+            <div className="p-6 space-y-4">
+              {error && <div className="p-3 rounded-xl bg-rose-50 text-rose-700 text-sm">{error}</div>}
+              <div>
+                <label className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                  <Icon d={Icons.Mail} className="w-3.5 h-3.5"/> Email
+                </label>
+                <input type="email" inputMode="email" value={email} onChange={e => setEmail(e.target.value)}
+                  onKeyDown={e => e.key === "Enter" && handleLogin()}
+                  placeholder="your@email.com" autoComplete="email"
+                  className="mt-1 w-full px-3 py-3 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-500 flex items-center gap-1.5">
+                  <Icon d={Icons.Lock} className="w-3.5 h-3.5"/> Password
+                </label>
+                <input type="password" value={password} onChange={e => setPassword(e.target.value)}
+                  onKeyDown={e => e.key === "Enter" && handleLogin()}
+                  placeholder="••••••••" autoComplete="current-password"
+                  className="mt-1 w-full px-3 py-3 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+              </div>
+              <button onClick={handleLogin} disabled={loading}
+                className="w-full py-3 rounded-xl bg-indigo-600 text-white font-semibold shadow-sm disabled:opacity-60 active:bg-indigo-700">
+                {loading ? "Signing in…" : "Sign In"}
+              </button>
+              <p className="text-center text-xs text-slate-400">
+                Forgot your password? Ask Khourshed to reset it in Supabase.
+              </p>
+              <div className="safe-bottom"/>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       CLAIM SCREEN  (first login — link email to profile)
+       ======================================================== */
+    function ClaimScreen({ people, userEmail, onClaim, onSignOut }) {
+      return (
+        <div className="min-h-screen bg-gradient-to-br from-indigo-600 to-violet-600 flex items-end sm:items-center justify-center p-4">
+          <div className="bg-white w-full sm:max-w-md sm:rounded-3xl rounded-t-3xl shadow-2xl overflow-hidden">
+            <div className="bg-gradient-to-r from-indigo-600 to-violet-600 px-6 py-8 text-white text-center">
+              <div className="text-4xl mb-2">👋</div>
+              <h2 className="text-xl font-bold">Who are you?</h2>
+              <p className="text-sm opacity-80 mt-1">Pick your name to link <b>{userEmail}</b> to your profile.</p>
+            </div>
+            <div className="p-5 space-y-2">
+              {people.map(p => (
+                <button key={p.id} onClick={() => onClaim(p.id)}
+                  className="w-full p-4 rounded-xl bg-slate-50 hover:bg-indigo-50 flex items-center gap-3 transition active:scale-98 text-left">
+                  <Avatar person={p} size="w-11 h-11"/>
+                  <div>
+                    <div className="font-semibold text-slate-900">{p.name}</div>
+                    <div className="text-xs text-slate-400">Tap to link your account</div>
+                  </div>
+                </button>
+              ))}
+              <button onClick={onSignOut} className="w-full text-sm text-slate-400 py-3 text-center">
+                Sign out
+              </button>
+              <div className="safe-bottom"/>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       NOT LINKED SCREEN
+       ======================================================== */
+    function NotLinkedScreen({ userEmail, onSignOut }) {
+      return (
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl p-6 max-w-sm w-full shadow-sm text-center space-y-4">
+            <div className="text-4xl">⚠️</div>
+            <h2 className="font-bold text-lg text-slate-900">Account Not Recognised</h2>
+            <p className="text-sm text-slate-500 leading-relaxed">
+              <span className="font-medium text-slate-700">{userEmail}</span> is not linked to any member profile. Ask Khourshed to add your email in the Members section.
+            </p>
+            <button onClick={onSignOut}
+              className="w-full py-2.5 rounded-xl bg-rose-50 text-rose-600 font-medium text-sm flex items-center justify-center gap-2">
+              <Icon d={Icons.LogOut} className="w-4 h-4"/> Sign Out
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       DASHBOARD
+       ======================================================== */
+    function Dashboard({ data, identity }) {
+      const { people, expenses, settings } = data;
+      const sym = settings.currencySymbol;
+      const balances    = useMemo(() => computeBalances(expenses, people),  [expenses, people]);
+      const settlements = useMemo(() => computeSettlements(balances),       [balances]);
+      const totalSpend  = expenses.reduce((s, e) => s + e.totalAmount, 0);
+      const nameOf      = id => people.find(p => p.id === id)?.name || "Unknown";
+      const thisMonth   = todayISO().slice(0, 7);
+      const thisMonthSpend = expenses.filter(e => e.date.startsWith(thisMonth)).reduce((s, e) => s + e.totalAmount, 0);
+
+      function shareSettlement() {
+        if (!expenses.length) { alert("No data to share yet."); return; }
+        let msg = `*Khorcha Split Summary*\n`;
+        msg += `Total spent: ${fmtMoney(totalSpend, sym)} across ${expenses.length} meals\n\n`;
+        msg += `*Per-Person Balance:*\n`;
+        people.forEach(p => {
+          const b = balances[p.id] || 0;
+          if (Math.abs(b) < 0.01) msg += `• ${p.name}: settled\n`;
+          else if (b > 0)         msg += `• ${p.name}: gets back ${fmtMoney(b, sym)}\n`;
+          else                    msg += `• ${p.name}: owes ${fmtMoney(-b, sym)}\n`;
+        });
+        if (settlements.length) {
+          msg += `\n*Settlement Plan:*\n`;
+          settlements.forEach(t => { msg += `${nameOf(t.from)} → ${nameOf(t.to)}: ${fmtMoney(t.amount, sym)}\n`; });
+        } else { msg += `\nAll settled! 🎉`; }
+        window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
+      }
+
+      return (
+        <div className="p-4 space-y-4 anim-in">
+          {identity && (
+            <div className="text-xs text-slate-500">
+              Hi <span className="font-medium text-slate-700">{nameOf(identity)}</span> 👋
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-3">
+            <div className="bg-gradient-to-br from-indigo-500 to-violet-600 text-white rounded-2xl p-4 shadow-sm">
+              <div className="text-xs opacity-80">Total Spend</div>
+              <div className="text-2xl font-bold mt-1">{fmtMoney(totalSpend, sym)}</div>
+              <div className="text-xs opacity-80 mt-1">{expenses.length} entries</div>
+            </div>
+            <div className="bg-gradient-to-br from-emerald-500 to-teal-600 text-white rounded-2xl p-4 shadow-sm">
+              <div className="text-xs opacity-80">This Month</div>
+              <div className="text-2xl font-bold mt-1">{fmtMoney(thisMonthSpend, sym)}</div>
+              <div className="text-xs opacity-80 mt-1">{thisMonth}</div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <h2 className="font-semibold text-slate-900 mb-3">Per-Person Balance</h2>
+            {!people.length ? <div className="text-slate-500 text-sm">No members yet.</div> : (
+              <div className="space-y-2">
+                {people.map(p => {
+                  const b = balances[p.id] || 0;
+                  const isPos = b > 0.009, isZero = Math.abs(b) < 0.01, isMe = p.id === identity;
+                  return (
+                    <div key={p.id} className="flex items-center justify-between py-2 border-b border-slate-100 last:border-0">
+                      <div className="flex items-center gap-3">
+                        <Avatar person={p} size="w-9 h-9"
+                          colorCls={isMe ? "bg-indigo-100 text-indigo-700" : "bg-slate-100 text-slate-700"}
+                          ringCls={isMe ? "ring-2 ring-indigo-300" : ""}/>
+                        <div>
+                          <div className="font-medium text-slate-900">{p.name} {isMe && <span className="text-xs text-indigo-600">(you)</span>}</div>
+                          <div className="text-xs text-slate-500">{isZero ? "Settled" : isPos ? "Gets back" : "Owes"}</div>
+                        </div>
+                      </div>
+                      <div className={`font-semibold ${isZero ? "text-slate-500" : isPos ? "text-emerald-600" : "text-rose-600"}`}>
+                        {fmtMoney(isZero ? 0 : Math.abs(b), sym)}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <div className="flex items-center justify-between mb-3">
+              <h2 className="font-semibold text-slate-900">Who Pays Whom</h2>
+              {expenses.length > 0 && (
+                <button onClick={shareSettlement}
+                  className="text-xs px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-medium flex items-center gap-1">
+                  <Icon d={Icons.Share} className="w-3.5 h-3.5"/> WhatsApp
+                </button>
+              )}
+            </div>
+            {!settlements.length ? (
+              <div className="text-slate-500 text-sm py-2">All settled! 🎉</div>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto scroll-area">
+                {settlements.map((tx, i) => (
+                  <div key={i} className="flex items-center justify-between p-3 rounded-xl bg-slate-50">
+                    <div className="flex items-center gap-2 flex-1 min-w-0">
+                      <span className="font-medium text-slate-900 truncate">{nameOf(tx.from)}</span>
+                      <Icon d={Icons.ArrowRight} className="w-4 h-4 text-slate-400 shrink-0"/>
+                      <span className="font-medium text-slate-900 truncate">{nameOf(tx.to)}</span>
+                    </div>
+                    <span className="font-semibold text-indigo-600 ml-3">{fmtMoney(tx.amount, sym)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <ChartsSection data={data}/>
+
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <h2 className="font-semibold text-slate-900 mb-3">Recent Entries</h2>
+            {!expenses.length ? (
+              <div className="text-slate-500 text-sm">No entries yet. Tap + to add one.</div>
+            ) : (
+              <div className="space-y-2">
+                {[...expenses].sort((a,b) => (b.date+b.createdAt).localeCompare(a.date+a.createdAt)).slice(0,5).map(e => (
+                  <div key={e.id} className="flex items-center justify-between py-2 border-b border-slate-100 last:border-0">
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-900">{e.mealType} <span className="text-slate-400 font-normal">· {e.date}</span></div>
+                      <div className="text-xs text-slate-500 truncate">{e.participantIds.map(id => people.find(p=>p.id===id)?.name||"?").join(", ")}</div>
+                    </div>
+                    <div className="font-semibold text-slate-900 ml-3">{fmtMoney(e.totalAmount, sym)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       EXPENSE FORM
+       ======================================================== */
+    function ExpenseForm({ data, setData, editing, onClose, defaultPayerId }) {
+      const { people, settings } = data;
+      const sym    = settings.currencySymbol;
+      const active = people.filter(p => p.active);
+      const [date,          setDate]          = useState(editing?.date || todayISO());
+      const [mealType,      setMealType]      = useState(editing?.mealType || "Lunch");
+      const [totalAmount,   setTotalAmount]   = useState(editing?.totalAmount?.toString() || "");
+      const [participantIds,setParticipantIds]= useState(editing?.participantIds || active.map(p => p.id));
+      const [splitPay,      setSplitPay]      = useState((editing?.payments?.length || 1) > 1);
+      const [singlePayerId, setSinglePayerId] = useState(editing?.payments?.[0]?.personId || defaultPayerId || active[0]?.id || "");
+      const [payments,      setPayments]      = useState(editing?.payments?.length > 1 ? editing.payments : [{ personId: active[0]?.id || "", amount: "" }]);
+      const [note,          setNote]          = useState(editing?.note || "");
+      const [showAddPerson, setShowAddPerson] = useState(false);
+      const [newPersonName, setNewPersonName] = useState("");
+      const total = parseFloat(totalAmount) || 0;
+      const splitPayTotal = payments.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0);
+      const splitMismatch = splitPay && Math.abs(splitPayTotal - total) > 0.01;
+      const sharePerPerson = participantIds.length > 0 ? total / participantIds.length : 0;
+      const toggleParticipant = pid => setParticipantIds(prev => prev.includes(pid) ? prev.filter(x => x !== pid) : [...prev, pid]);
+      const addPaymentRow    = () => setPayments(prev => [...prev, { personId: active[0]?.id || "", amount: "" }]);
+      const removePaymentRow = idx => setPayments(prev => prev.filter((_, i) => i !== idx));
+      const updatePayment    = (idx, k, v) => setPayments(prev => prev.map((p, i) => i === idx ? { ...p, [k]: v } : p));
+      function addNewPerson() {
+        const name = newPersonName.trim(); if (!name) return;
+        const np = { id: uid(), name, email: "", active: true, bankDetails: emptyBank() };
+        setData(d => ({ ...d, people: [...d.people, np] }));
+        setParticipantIds(prev => [...prev, np.id]);
+        setNewPersonName(""); setShowAddPerson(false);
+      }
+      function save() {
+        if (!total || total <= 0) { alert("Enter a valid total amount."); return; }
+        if (!participantIds.length) { alert("Select at least one participant."); return; }
+        const finalPayments = splitPay
+          ? payments.filter(p => p.personId && parseFloat(p.amount) > 0).map(p => ({ personId: p.personId, amount: parseFloat(p.amount) }))
+          : [{ personId: singlePayerId, amount: total }];
+        if (!finalPayments.length) { alert("Add at least one payer."); return; }
+        const sumPaid = finalPayments.reduce((s, p) => s + p.amount, 0);
+        if (Math.abs(sumPaid - total) > 0.01 && !confirm(`Payments (${fmtMoney(sumPaid, sym)}) don't match total (${fmtMoney(total, sym)}). Save anyway?`)) return;
+        const entry = { id: editing?.id || uid(), date, mealType, totalAmount: total, participantIds, payments: finalPayments, note: note.trim(), createdAt: editing?.createdAt || new Date().toISOString() };
+        setData(d => ({ ...d, expenses: editing ? d.expenses.map(e => e.id === editing.id ? entry : e) : [...d.expenses, entry] }));
+        onClose();
+      }
+      return (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="text-xs text-slate-500">Date</label>
+              <input type="date" value={date} onChange={e => setDate(e.target.value)}
+                className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+            </div>
+            <div>
+              <label className="text-xs text-slate-500">Meal</label>
+              <select value={mealType} onChange={e => setMealType(e.target.value)}
+                className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                <option>Breakfast</option><option>Lunch</option><option>Dinner</option>
+                <option>Snacks</option><option>Coffee/Tea</option><option>Other</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="text-xs text-slate-500">Total Amount ({sym})</label>
+            <input type="number" inputMode="decimal" value={totalAmount} onChange={e => setTotalAmount(e.target.value)} placeholder="0.00"
+              className="mt-1 w-full px-3 py-3 text-lg font-semibold rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs text-slate-500">Who ate? ({participantIds.length})
+                {participantIds.length > 0 && total > 0 && <span className="ml-2 text-indigo-600 font-medium">{fmtMoney(sharePerPerson, sym)}/person</span>}
+              </label>
+              <button onClick={() => setShowAddPerson(v => !v)} className="text-xs text-indigo-600 font-medium flex items-center gap-1">
+                <Icon d={Icons.Plus} className="w-3.5 h-3.5"/> Add person
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {active.map(p => {
+                const sel = participantIds.includes(p.id);
+                return (
+                  <button key={p.id} onClick={() => toggleParticipant(p.id)}
+                    className={`px-3 py-1.5 rounded-full text-sm font-medium transition ${sel ? "bg-indigo-600 text-white" : "bg-slate-100 text-slate-700"}`}>
+                    {sel && "✓ "}{p.name}
+                  </button>
+                );
+              })}
+            </div>
+            {showAddPerson && (
+              <div className="mt-2 flex gap-2 anim-in">
+                <input type="text" value={newPersonName} onChange={e => setNewPersonName(e.target.value)}
+                  onKeyDown={e => e.key === "Enter" && addNewPerson()} placeholder="Name"
+                  className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+                <button onClick={addNewPerson} className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-medium">Add</button>
+              </div>
+            )}
+          </div>
+          <div>
+            <div className="flex items-center justify-between mb-2">
+              <label className="text-xs text-slate-500">Paid by</label>
+              <label className="flex items-center gap-2 text-xs text-slate-600">
+                <input type="checkbox" checked={splitPay} onChange={e => setSplitPay(e.target.checked)} className="rounded"/> Split payment
+              </label>
+            </div>
+            {!splitPay ? (
+              <select value={singlePayerId} onChange={e => setSinglePayerId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                {active.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            ) : (
+              <div className="space-y-2">
+                {payments.map((pay, idx) => (
+                  <div key={idx} className="flex gap-2">
+                    <select value={pay.personId} onChange={e => updatePayment(idx,"personId",e.target.value)}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                      {active.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                    </select>
+                    <input type="number" inputMode="decimal" value={pay.amount}
+                      onChange={e => updatePayment(idx,"amount",e.target.value)} placeholder="0.00"
+                      className="w-28 px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+                    {payments.length > 1 && (
+                      <button onClick={() => removePaymentRow(idx)} className="p-2 rounded-xl text-rose-500 hover:bg-rose-50">
+                        <Icon d={Icons.Trash} className="w-4 h-4"/>
+                      </button>
+                    )}
+                  </div>
+                ))}
+                <button onClick={addPaymentRow} className="text-sm text-indigo-600 font-medium flex items-center gap-1">
+                  <Icon d={Icons.Plus} className="w-4 h-4"/> Add payer
+                </button>
+                <div className={`text-xs ${splitMismatch ? "text-rose-600" : "text-slate-500"}`}>
+                  Paid: {fmtMoney(splitPayTotal, sym)} / Total: {fmtMoney(total, sym)}{splitMismatch && " — does not match!"}
+                </div>
+              </div>
+            )}
+          </div>
+          <div>
+            <label className="text-xs text-slate-500">Note (optional)</label>
+            <input type="text" value={note} onChange={e => setNote(e.target.value)} placeholder="Restaurant name, etc."
+              className="mt-1 w-full px-3 py-2 rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+          </div>
+          <button onClick={save} className="w-full py-3 rounded-xl bg-indigo-600 text-white font-semibold shadow-sm active:bg-indigo-700">
+            {editing ? "Update Entry" : "Save Entry"}
+          </button>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       HISTORY
+       ======================================================== */
+    function History({ data, setData, setEditingExpense, setTab }) {
+      const { expenses, people, settings } = data;
+      const sym    = settings.currencySymbol;
+      const nameOf = id => people.find(p => p.id === id)?.name || "?";
+      const sorted = [...expenses].sort((a, b) => (b.date+b.createdAt).localeCompare(a.date+a.createdAt));
+      const [filterPerson, setFilterPerson] = useState("");
+      const [filterMonth,  setFilterMonth]  = useState("");
+      const filtered = sorted.filter(e => {
+        if (filterPerson && !e.participantIds.includes(filterPerson) && !e.payments.some(p => p.personId === filterPerson)) return false;
+        if (filterMonth && !e.date.startsWith(filterMonth)) return false;
+        return true;
+      });
+      const months = [...new Set(expenses.map(e => e.date.slice(0,7)))].sort().reverse();
+      const deleteExpense = id => { if (!confirm("Delete this entry?")) return; setData(d => ({ ...d, expenses: d.expenses.filter(e => e.id !== id) })); };
+      return (
+        <div className="p-4 space-y-3 anim-in">
+          {expenses.length > 0 && (
+            <div className="grid grid-cols-2 gap-2">
+              <select value={filterPerson} onChange={e => setFilterPerson(e.target.value)} className="px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white">
+                <option value="">All people</option>
+                {people.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+              <select value={filterMonth} onChange={e => setFilterMonth(e.target.value)} className="px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white">
+                <option value="">All months</option>
+                {months.map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+            </div>
+          )}
+          <h2 className="font-semibold text-slate-900 text-sm">
+            {filtered.length} {filtered.length === 1 ? "entry" : "entries"}
+            {(filterPerson || filterMonth) && expenses.length !== filtered.length && (
+              <button onClick={() => { setFilterPerson(""); setFilterMonth(""); }} className="ml-2 text-xs text-indigo-600 font-medium">Clear filters</button>
+            )}
+          </h2>
+          {!sorted.length ? (
+            <div className="bg-white rounded-2xl p-8 text-center text-slate-500"><div className="text-4xl mb-2">🍽️</div>No entries yet. Tap + to add your first meal.</div>
+          ) : !filtered.length ? (
+            <div className="bg-white rounded-2xl p-6 text-center text-slate-500 text-sm">No entries match these filters.</div>
+          ) : filtered.map(e => (
+            <div key={e.id} className="bg-white rounded-2xl p-4 shadow-sm">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-slate-900">{e.mealType}</span>
+                    <span className="text-xs text-slate-400">{e.date}</span>
+                  </div>
+                  {e.note && <div className="text-xs text-slate-500 mt-0.5">{e.note}</div>}
+                  <div className="text-xs text-slate-600 mt-1"><span className="text-slate-400">Ate:</span> {e.participantIds.map(nameOf).join(", ")}</div>
+                  <div className="text-xs text-slate-600 mt-0.5"><span className="text-slate-400">Paid:</span> {e.payments.map(p => `${nameOf(p.personId)} (${fmtMoney(p.amount, sym)})`).join(", ")}</div>
+                </div>
+                <div className="text-right">
+                  <div className="font-semibold text-slate-900">{fmtMoney(e.totalAmount, sym)}</div>
+                  <div className="text-xs text-slate-400">{fmtMoney(e.totalAmount / e.participantIds.length, sym)}/person</div>
+                </div>
+              </div>
+              <div className="flex gap-2 mt-3 pt-3 border-t border-slate-100">
+                <button onClick={() => { setEditingExpense(e); setTab("add"); }}
+                  className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 font-medium text-sm flex items-center justify-center gap-1">
+                  <Icon d={Icons.Edit} className="w-4 h-4"/> Edit
+                </button>
+                <button onClick={() => deleteExpense(e.id)}
+                  className="flex-1 py-2 rounded-xl bg-rose-50 text-rose-600 font-medium text-sm flex items-center justify-center gap-1">
+                  <Icon d={Icons.Trash} className="w-4 h-4"/> Delete
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    /* ========================================================
+       PROFILE TAB
+       ======================================================== */
+    function CopyButton({ value, label = "Copy" }) {
+      const toast = useToast();
+      if (!value) return null;
+      return (
+        <button onClick={() => { navigator.clipboard.writeText(value); toast.show("Copied " + label, "success"); }}
+          className="text-[10px] px-2 py-0.5 rounded bg-slate-200 text-slate-700 font-medium hover:bg-slate-300 active:scale-95 transition">{label}</button>
+      );
+    }
+    function BankDetailsView({ person }) {
+      const b = person.bankDetails || emptyBank();
+      const isEmpty = !b.bankName && !b.accountNumber && !b.iban && !b.phone && !b.accountHolder;
+      if (isEmpty) return <div className="text-xs text-slate-400 italic py-2">No bank details added yet.</div>;
+      const Row = ({ label, value, copyLabel }) => value ? (
+        <div className="flex items-start justify-between gap-2 py-1.5 border-b border-slate-100 last:border-0">
+          <div className="min-w-0 flex-1">
+            <div className="text-[10px] uppercase tracking-wide text-slate-400">{label}</div>
+            <div className="text-sm text-slate-800 break-all">{value}</div>
+          </div>
+          <CopyButton value={value} label={copyLabel || "Copy"}/>
+        </div>
+      ) : null;
+      return (
+        <div className="space-y-0.5">
+          <Row label="Account Holder" value={b.accountHolder} copyLabel="Name"/>
+          <Row label="Bank"           value={b.bankName}      copyLabel="Bank"/>
+          <Row label="Account No."    value={b.accountNumber} copyLabel="Acc"/>
+          <Row label="IBAN"           value={b.iban}          copyLabel="IBAN"/>
+          <Row label="Phone / WhatsApp" value={b.phone}       copyLabel="Phone"/>
+          {b.notes && <div className="pt-1.5"><div className="text-[10px] uppercase tracking-wide text-slate-400">Notes</div><div className="text-xs text-slate-600 italic">{b.notes}</div></div>}
+        </div>
+      );
+    }
+    function BankDetailsForm({ person, onSave, onCancel }) {
+      const [form, setForm] = useState({ ...emptyBank(), ...(person.bankDetails || {}) });
+      const upd = (k, v) => setForm(prev => ({ ...prev, [k]: v }));
+      const cls = "mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500";
+      return (
+        <div className="space-y-3 anim-in">
+          <div><label className="text-xs text-slate-500">Account Holder Name</label><input type="text" value={form.accountHolder} onChange={e => upd("accountHolder",e.target.value)} placeholder="As shown on bank statement" className={cls}/></div>
+          <div><label className="text-xs text-slate-500">Bank Name</label><input type="text" value={form.bankName} onChange={e => upd("bankName",e.target.value)} placeholder="e.g. Emirates NBD, ADCB, FAB" className={cls}/></div>
+          <div><label className="text-xs text-slate-500">Account Number</label><input type="text" value={form.accountNumber} onChange={e => upd("accountNumber",e.target.value)} placeholder="e.g. 1234567890" className={cls}/></div>
+          <div><label className="text-xs text-slate-500">IBAN</label><input type="text" value={form.iban} onChange={e => upd("iban",e.target.value)} placeholder="AE12 3456 7890 1234 5678 9012" className={cls}/></div>
+          <div><label className="text-xs text-slate-500">Phone / WhatsApp</label><input type="tel" value={form.phone} onChange={e => upd("phone",e.target.value)} placeholder="+971 50 123 4567" className={cls}/></div>
+          <div><label className="text-xs text-slate-500">Notes (optional)</label><textarea value={form.notes} onChange={e => upd("notes",e.target.value)} placeholder="e.g. Prefer Beam app" rows="2" className={cls}/></div>
+          <div className="flex gap-2">
+            <button onClick={onCancel} className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 font-medium text-sm">Cancel</button>
+            <button onClick={() => onSave(form)} className="flex-1 py-2 rounded-xl bg-indigo-600 text-white font-medium text-sm">Save</button>
+          </div>
+        </div>
+      );
+    }
+
+    function Profile({ data, setData, identity }) {
+      const toast = useToast();
+      const [editingId, setEditingId] = useState(null);
+      const photoRef = useRef(null);
+      const [photoTargetId, setPhotoTargetId] = useState(null);
+      const me     = identity ? data.people.find(p => p.id === identity) : null;
+      const others = data.people.filter(p => p.id !== identity);
+
+      function openPhotoUpload(personId) { setPhotoTargetId(personId); setTimeout(() => photoRef.current?.click(), 0); }
+      function handlePhotoChange(e) {
+        const file = e.target.files[0]; if (!file || !photoTargetId) return;
+        const reader = new FileReader();
+        reader.onload = ev => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement("canvas");
+            const max = 400; let w = img.width, h = img.height;
+            if (w > h) { if (w > max) { h = Math.round(h*max/w); w = max; } }
+            else       { if (h > max) { w = Math.round(w*max/h); h = max; } }
+            canvas.width = w; canvas.height = h;
+            canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+            const photo = canvas.toDataURL("image/jpeg", 0.82);
+            const tid = photoTargetId;
+            setData(d => ({ ...d, people: d.people.map(p => p.id === tid ? { ...p, photo } : p) }));
+            toast.show("Photo updated ✓", "success");
+          };
+          img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file); e.target.value = "";
+      }
+      function removePhoto(pid) { setData(d => ({ ...d, people: d.people.map(p => p.id === pid ? { ...p, photo: null } : p) })); toast.show("Photo removed","info"); }
+      function saveBank(pid, bankDetails) { setData(d => ({ ...d, people: d.people.map(p => p.id === pid ? { ...p, bankDetails } : p) })); setEditingId(null); toast.show("Bank details saved","success"); }
+      function shareMyBank() {
+        if (!me) return;
+        const b = me.bankDetails || emptyBank();
+        let msg = `*${me.name}'s Bank Details*\n`;
+        if (b.accountHolder) msg += `Account Holder: ${b.accountHolder}\n`;
+        if (b.bankName)      msg += `Bank: ${b.bankName}\n`;
+        if (b.accountNumber) msg += `Account No: ${b.accountNumber}\n`;
+        if (b.iban)          msg += `IBAN: ${b.iban}\n`;
+        if (b.phone)         msg += `Phone: ${b.phone}\n`;
+        if (b.notes)         msg += `Notes: ${b.notes}\n`;
+        window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, "_blank");
+      }
+      return (
+        <div className="p-4 space-y-4 anim-in">
+          <input ref={photoRef} type="file" accept="image/*" capture="user" className="hidden" onChange={handlePhotoChange}/>
+          {me ? (
+            <div className="bg-gradient-to-br from-indigo-500 to-violet-600 text-white rounded-2xl p-4 shadow-sm">
+              <div className="flex items-center gap-3 mb-3">
+                <div className="relative shrink-0">
+                  <button onClick={() => openPhotoUpload(me.id)}
+                    className="w-16 h-16 rounded-full overflow-hidden bg-white/20 grid place-items-center font-bold text-xl focus:outline-none active:scale-95 transition">
+                    {me.photo ? <img src={me.photo} alt={me.name} className="w-full h-full object-cover"/> : <span>{me.name.slice(0,1).toUpperCase()}</span>}
+                  </button>
+                  <div className="absolute bottom-0 right-0 w-6 h-6 rounded-full bg-white text-indigo-600 grid place-items-center shadow pointer-events-none">
+                    <Icon d={Icons.Camera} className="w-3.5 h-3.5"/>
+                  </div>
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-xs opacity-80">My Profile</div>
+                  <div className="font-bold text-lg leading-tight">{me.name}</div>
+                  <button onClick={() => me.photo ? removePhoto(me.id) : openPhotoUpload(me.id)}
+                    className="text-xs opacity-70 hover:opacity-100 underline mt-0.5">
+                    {me.photo ? "Remove photo" : "Add photo"}
+                  </button>
+                </div>
+                {editingId !== me.id && (
+                  <button onClick={() => setEditingId(me.id)}
+                    className="px-3 py-1.5 rounded-lg bg-white/20 hover:bg-white/30 text-xs font-medium flex items-center gap-1 shrink-0">
+                    <Icon d={Icons.Edit} className="w-3.5 h-3.5"/> Edit
+                  </button>
+                )}
+              </div>
+              <div className="bg-white rounded-xl p-3 text-slate-900">
+                {editingId === me.id
+                  ? <BankDetailsForm person={me} onSave={b => saveBank(me.id,b)} onCancel={() => setEditingId(null)}/>
+                  : <BankDetailsView person={me}/>}
+              </div>
+              {editingId !== me.id && me.bankDetails?.bankName && (
+                <button onClick={shareMyBank}
+                  className="w-full mt-3 py-2 rounded-xl bg-white/20 hover:bg-white/30 text-sm font-medium flex items-center justify-center gap-2">
+                  <Icon d={Icons.Share} className="w-4 h-4"/> Share my details on WhatsApp
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-sm text-amber-800">
+              <div className="font-semibold mb-1">Profile not linked</div>
+              <div className="text-xs">Your login is not linked to a member profile. Ask Khourshed to add your email in Members.</div>
+            </div>
+          )}
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <h2 className="font-semibold text-slate-900 mb-1">{me ? "Team Members" : "All Members"}</h2>
+            <p className="text-xs text-slate-500 mb-3">Tap any name to view bank details for manual transfers.</p>
+            {others.length === 0 && me ? (
+              <div className="text-xs text-slate-400 py-2">No other members yet.</div>
+            ) : (
+              <div className="space-y-2">
+                {(me ? others : data.people).map(p => (
+                  <div key={p.id} className="border border-slate-100 rounded-xl overflow-hidden">
+                    <div className="flex items-center justify-between p-3 bg-slate-50">
+                      <div className="flex items-center gap-3">
+                        <Avatar person={p} size="w-9 h-9"/>
+                        <div>
+                          <div className="font-medium text-slate-900">{p.name}</div>
+                          <div className="text-xs text-slate-500">{p.bankDetails?.bankName || "No bank details"}</div>
+                        </div>
+                      </div>
+                      <button onClick={() => setEditingId(editingId === p.id ? null : p.id)}
+                        className="px-2.5 py-1 rounded-lg bg-white text-slate-700 text-xs font-medium border border-slate-200">
+                        {editingId === p.id ? "Close" : (p.bankDetails?.bankName ? "View" : "Add")}
+                      </button>
+                    </div>
+                    {editingId === p.id && (
+                      <div className="p-3 anim-in space-y-2">
+                        <BankDetailsView person={p}/>
+                        <div className="flex gap-2 mt-3">
+                          <button onClick={() => openPhotoUpload(p.id)}
+                            className="flex-1 py-2 rounded-xl bg-indigo-50 text-indigo-700 text-sm font-medium flex items-center justify-center gap-1">
+                            <Icon d={Icons.Camera} className="w-4 h-4"/> {p.photo ? "Change photo" : "Add photo"}
+                          </button>
+                          <button onClick={() => setEditingId(`edit-${p.id}`)}
+                            className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 text-sm font-medium flex items-center justify-center gap-1">
+                            <Icon d={Icons.Edit} className="w-4 h-4"/> Edit details
+                          </button>
+                        </div>
+                        {p.photo && <button onClick={() => removePhoto(p.id)} className="w-full py-1.5 rounded-xl bg-rose-50 text-rose-500 text-xs font-medium">Remove photo</button>}
+                      </div>
+                    )}
+                    {editingId === `edit-${p.id}` && (
+                      <div className="p-3 bg-slate-50">
+                        <BankDetailsForm person={p} onSave={b => saveBank(p.id,b)} onCancel={() => setEditingId(p.id)}/>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="text-center text-[11px] text-slate-400 px-4 leading-relaxed">
+            Bank details are stored in Supabase and visible to all members.
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       MORE TAB
+       ======================================================== */
+    function MoreTab({ data, setData, config, authUser, onSignOut, onReconnect, syncing, onSync }) {
+      const toast = useToast();
+      const fileRef = useRef(null);
+      const [newName,       setNewName]       = useState("");
+      const [editingMember, setEditingMember] = useState(null); // { id, name, email }
+
+      function addPerson() {
+        const name = newName.trim(); if (!name) return;
+        setData(d => ({ ...d, people: [...d.people, { id: uid(), name, email: "", active: true, bankDetails: emptyBank(), photo: null }] }));
+        setNewName("");
+      }
+      function toggleActive(id) { setData(d => ({ ...d, people: d.people.map(p => p.id === id ? { ...p, active: !p.active } : p) })); }
+      function startEdit(p)   { setEditingMember({ id: p.id, name: p.name, email: p.email || "" }); }
+      function saveMember() {
+        if (!editingMember?.name?.trim()) return;
+        setData(d => ({ ...d, people: d.people.map(p => p.id === editingMember.id ? { ...p, name: editingMember.name.trim(), email: editingMember.email.trim().toLowerCase() } : p) }));
+        setEditingMember(null); toast.show("Member updated", "success");
+      }
+      function deletePerson(id) {
+        const used = data.expenses.filter(e => e.participantIds.includes(id) || e.payments.some(p => p.personId === id));
+        if (used.length > 0) { if (!confirm(`This person is in ${used.length} entries. Deleting will affect those. Continue?`)) return; }
+        else if (!confirm("Delete this person?")) return;
+        setData(d => ({ ...d, people: d.people.filter(p => p.id !== id) }));
+      }
+      function exportData() {
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement("a"); a.href = url; a.download = `khorchasplit-backup-${todayISO()}.json`; a.click(); URL.revokeObjectURL(url);
+        toast.show("Backup downloaded", "success");
+      }
+      function importData(e) {
+        const file = e.target.files[0]; if (!file) return;
+        const reader = new FileReader();
+        reader.onload = ev => { try { const p = JSON.parse(ev.target.result); if (!confirm("Replace all current data?")) return; setData(p); toast.show("Data imported","success"); } catch { toast.show("Invalid file","error"); } };
+        reader.readAsText(file);
+      }
+      function clearAll() {
+        if (!confirm("Clear ALL data? Cannot be undone.")) return;
+        if (!confirm("Are you absolutely sure?")) return;
+        setData(defaultData); toast.show("All data cleared","info");
+      }
+
+      return (
+        <div className="p-4 space-y-4 anim-in">
+
+          {/* Account */}
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <h2 className="font-semibold text-slate-900 mb-3 flex items-center gap-2">
+              <Icon d={Icons.User} className="w-4 h-4 text-indigo-600"/> My Account
+            </h2>
+            <div className="flex items-center gap-3 mb-3">
+              <div className="w-10 h-10 rounded-full bg-indigo-100 text-indigo-700 grid place-items-center font-semibold shrink-0">
+                {authUser?.email?.slice(0,1).toUpperCase() || "?"}
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-slate-900 truncate">{authUser?.email}</div>
+                <div className="text-xs text-slate-400">Signed in</div>
+              </div>
+            </div>
+            <button onClick={onSignOut}
+              className="w-full py-2.5 rounded-xl bg-rose-50 text-rose-600 font-medium text-sm flex items-center justify-center gap-2">
+              <Icon d={Icons.LogOut} className="w-4 h-4"/> Sign Out
+            </button>
+          </div>
+
+          {/* Members */}
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <h2 className="font-semibold text-slate-900 mb-3">Members ({data.people.length})</h2>
+            <div className="flex gap-2 mb-3">
+              <input type="text" value={newName} onChange={e => setNewName(e.target.value)}
+                onKeyDown={e => e.key === "Enter" && addPerson()} placeholder="Add new member…"
+                className="flex-1 px-3 py-2 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+              <button onClick={addPerson} className="px-4 py-2 rounded-xl bg-indigo-600 text-white font-medium">Add</button>
+            </div>
+            <div className="space-y-2">
+              {data.people.map(p => (
+                <div key={p.id} className={`rounded-xl border ${p.active ? "border-slate-100" : "border-slate-200"}`}>
+                  <div className={`flex items-center justify-between p-3 rounded-xl ${p.active ? "bg-slate-50" : "bg-slate-100 opacity-60"}`}>
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <Avatar person={p} size="w-9 h-9" colorCls="bg-white text-slate-700"/>
+                      <div className="min-w-0">
+                        <div className="font-medium text-slate-900 text-sm">{p.name}</div>
+                        <div className="text-xs truncate">
+                          {p.email
+                            ? <span className="text-slate-400">{p.email}</span>
+                            : <span className="text-amber-500 italic">No email — can't login</span>}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex gap-1 shrink-0 ml-2">
+                      <button onClick={() => toggleActive(p.id)}
+                        className={`px-2 py-1 rounded-lg text-xs font-medium ${p.active ? "bg-slate-200 text-slate-700" : "bg-emerald-100 text-emerald-700"}`}>
+                        {p.active ? "Off" : "On"}
+                      </button>
+                      <button onClick={() => editingMember?.id === p.id ? setEditingMember(null) : startEdit(p)}
+                        className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200">
+                        <Icon d={Icons.Edit} className="w-4 h-4"/>
+                      </button>
+                      <button onClick={() => deletePerson(p.id)}
+                        className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50">
+                        <Icon d={Icons.Trash} className="w-4 h-4"/>
+                      </button>
+                    </div>
+                  </div>
+                  {editingMember?.id === p.id && (
+                    <div className="p-3 space-y-2 anim-in border-t border-slate-100">
+                      <div>
+                        <label className="text-xs text-slate-500">Name</label>
+                        <input type="text" value={editingMember.name}
+                          onChange={e => setEditingMember(prev => ({ ...prev, name: e.target.value }))}
+                          className="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+                      </div>
+                      <div>
+                        <label className="text-xs text-slate-500">Login email <span className="text-indigo-600">(must match Supabase auth)</span></label>
+                        <input type="email" value={editingMember.email}
+                          onChange={e => setEditingMember(prev => ({ ...prev, email: e.target.value }))}
+                          placeholder="their@email.com"
+                          className="mt-1 w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"/>
+                      </div>
+                      <div className="flex gap-2">
+                        <button onClick={() => setEditingMember(null)} className="flex-1 py-2 rounded-xl bg-slate-100 text-slate-700 text-sm font-medium">Cancel</button>
+                        <button onClick={saveMember} className="flex-1 py-2 rounded-xl bg-indigo-600 text-white text-sm font-medium">Save</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Cloud Sync */}
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <div className="flex items-center justify-between mb-2">
+              <h2 className="font-semibold text-slate-900 flex items-center gap-2">
+                <Icon d={Icons.Cloud} className="w-5 h-5 text-indigo-600"/> Cloud Sync
+                <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700">ON</span>
+              </h2>
+              <button onClick={onSync} disabled={syncing}
+                className="text-xs px-2 py-1 rounded-lg bg-indigo-50 text-indigo-700 font-medium flex items-center gap-1 disabled:opacity-50">
+                <Icon d={Icons.Refresh} className={`w-3.5 h-3.5 ${syncing ? "spin" : ""}`}/>
+                {syncing ? "Syncing…" : "Sync now"}
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Connected to <span className="font-medium text-slate-700 break-all">{config.supabaseUrl?.replace(/^https?:\/\//,"").slice(0,35)}…</span>
+            </p>
+            <button onClick={onReconnect} className="mt-2 text-xs text-slate-400 underline">Change database connection</button>
+          </div>
+
+          {/* Backup */}
+          <div className="bg-white rounded-2xl p-4 shadow-sm">
+            <h2 className="font-semibold text-slate-900 mb-3">Backup & Restore</h2>
+            <div className="grid grid-cols-2 gap-2">
+              <button onClick={exportData} className="py-2 rounded-xl bg-slate-100 text-slate-700 font-medium text-sm flex items-center justify-center gap-1">
+                <Icon d={Icons.Download} className="w-4 h-4"/> Export JSON
+              </button>
+              <button onClick={() => fileRef.current?.click()} className="py-2 rounded-xl bg-slate-100 text-slate-700 font-medium text-sm flex items-center justify-center gap-1">
+                <Icon d={Icons.Upload} className="w-4 h-4"/> Import JSON
+              </button>
+              <input ref={fileRef} type="file" accept=".json" className="hidden" onChange={importData}/>
+            </div>
+            <button onClick={clearAll} className="w-full mt-2 py-2 rounded-xl bg-rose-50 text-rose-600 font-medium text-sm">Clear all data</button>
+          </div>
+
+          <div className="text-center text-xs text-slate-400 pt-2 pb-6">
+            Khorcha Split v2 · Made for Khourshed & team
+          </div>
+        </div>
+      );
+    }
+
+    /* ========================================================
+       APP ROOT  —  auth state machine
+       States: init → setup | loading_auth → login | loading_data → claim | not_linked | ready
+       ======================================================== */
+    function App() {
+      const [config,        setConfigRaw]  = useState(loadConfig);
+      const [appState,      setAppState]   = useState("init");
+      const [authUser,      setAuthUser]   = useState(null);
+      const [data,          setDataRaw]    = useState(null);
+      const [identity,      setIdentity]   = useState(null);
+      const [tab,           setTab]        = useState("home");
+      const [editingExpense,setEditingExpense] = useState(null);
+      const [syncing,       setSyncing]    = useState(false);
+      const toast = useToast();
+      const authSubRef = useRef(null);
+
+      /* ---- init ---- */
+      useEffect(() => {
+        if (!config.supabaseUrl || !config.supabaseKey) { setAppState("setup"); return; }
+        initAuth(config);
+        return () => authSubRef.current?.unsubscribe();
+      }, []);
+
+      async function initAuth(cfg) {
+        setAppState("loading_auth");
+        const client = getSupabaseClient(cfg);
+        if (!client) { setAppState("setup"); return; }
+        const { data: { subscription } } = client.auth.onAuthStateChange(async (event, session) => {
+          if (event === "SIGNED_OUT") { setAuthUser(null); setDataRaw(null); setIdentity(null); setAppState("login"); }
+        });
+        authSubRef.current = subscription;
+        const { data: { session } } = await client.auth.getSession();
+        if (session?.user) { setAuthUser(session.user); await loadAppData(session.user, client); }
+        else setAppState("login");
+      }
+
+      async function loadAppData(user, client) {
+        setAppState("loading_data");
+        try {
+          let remote = await loadFromSupabase(client);
+          // First ever use — seed default people
+          if (!remote.people.length) {
+            for (const p of defaultPeople) await upsertPerson(client, p);
+            remote = await loadFromSupabase(client);
+          }
+          saveLocal(remote);
+          setDataRaw(remote);
+          const me = remote.people.find(p => emailsMatch(p.email, user.email));
+          setIdentity(me?.id || null);
+          setAppState(me ? "ready" : (remote.people.some(p => !p.email) ? "claim" : "not_linked"));
+        } catch (err) {
+          console.error(err);
+          const cached = loadLocal();
+          if (cached.people.length) {
+            setDataRaw(cached);
+            const me = cached.people.find(p => emailsMatch(p.email, user.email));
+            setIdentity(me?.id || null);
+            setAppState(me ? "ready" : "claim");
+            toast.show("Offline — using cached data", "info");
+          } else {
+            toast.show("Could not load data: " + (err.message || "check connection"), "error");
+            setAppState("login");
+          }
+        }
+      }
+
+      /* ---- setData + background sync ---- */
+      const setData = useCallback((updater) => {
+        setDataRaw(prev => {
+          const next = typeof updater === "function" ? updater(prev) : updater;
+          saveLocal(next);
+          queueSync(prev, next);
+          return next;
+        });
+      }, [config]);
+
+      const setConfig = useCallback((c) => { setConfigRaw(c); saveConfig(c); }, []);
+
+      async function queueSync(oldD, newD) {
+        const client = getSupabaseClient(config);
+        if (!client) return;
+        try {
+          const op = new Map((oldD?.people||[]).map(p=>[p.id,p])), np = new Map((newD?.people||[]).map(p=>[p.id,p]));
+          for (const [id,p] of np) { const o=op.get(id); if(!o||JSON.stringify(o)!==JSON.stringify(p)) await upsertPerson(client,p); }
+          for (const [id] of op) if(!np.has(id)) await deletePersonRemote(client,id);
+          const oe = new Map((oldD?.expenses||[]).map(e=>[e.id,e])), ne = new Map((newD?.expenses||[]).map(e=>[e.id,e]));
+          for (const [id,e] of ne) { const o=oe.get(id); if(!o||JSON.stringify(o)!==JSON.stringify(e)) await upsertExpense(client,e); }
+          for (const [id] of oe) if(!ne.has(id)) await deleteExpenseRemote(client,id);
+        } catch (err) { console.error("Sync error:",err); toast.show("Sync failed: "+(err.message||"unknown"),"error"); }
+      }
+
+      async function syncNow() {
+        const client = getSupabaseClient(config); if (!client) return;
+        setSyncing(true);
+        try {
+          const remote = await loadFromSupabase(client);
+          setDataRaw(prev => { const next={...prev,people:remote.people,expenses:remote.expenses}; saveLocal(next); return next; });
+          toast.show("Synced from cloud ✓","success");
+        } catch (err) { toast.show("Sync failed: "+(err.message||""),"error"); }
+        setSyncing(false);
+      }
+
+      /* ---- auth actions ---- */
+      async function handleSetup(newCfg) {
+        const full = { ...newCfg, useSupabase: true };
+        setConfigRaw(full); saveConfig(full);
+        _sbClient = null; // reset cached client
+        await initAuth(full);
+      }
+      async function handleLogin(user) { setAuthUser(user); const client=getSupabaseClient(config); await loadAppData(user,client); }
+      async function handleClaim(personId) {
+        setData(d => ({ ...d, people: d.people.map(p => p.id===personId ? {...p,email:authUser.email.toLowerCase()} : p) }));
+        setIdentity(personId); setAppState("ready"); toast.show("Account linked! Welcome 👋","success");
+      }
+      async function handleSignOut() {
+        const client = getSupabaseClient(config); if (client) await client.auth.signOut();
+        setAuthUser(null); setDataRaw(null); setIdentity(null); setAppState("login");
+      }
+      function handleReconnect() {
+        const newCfg = { ...config, supabaseUrl:"", supabaseKey:"", useSupabase:false };
+        setConfigRaw(newCfg); saveConfig(newCfg); _sbClient=null; setAppState("setup");
+      }
+
+      useEffect(() => { if (tab !== "add") setEditingExpense(null); }, [tab]);
+      useEffect(() => { if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(()=>{}); }, []);
+
+      /* ---- render based on state ---- */
+      if (["init","loading_auth","loading_data"].includes(appState)) {
+        return <SplashScreen message={appState==="loading_data" ? "Loading your data…" : "Starting up…"}/>;
+      }
+      if (appState === "setup")      return <SetupScreen onSetup={handleSetup}/>;
+      if (appState === "login")      return <LoginScreen config={config} onLogin={handleLogin}/>;
+      if (appState === "not_linked") return <NotLinkedScreen userEmail={authUser?.email} onSignOut={handleSignOut}/>;
+      if (appState === "claim") {
+        const unclaimed = (data?.people||[]).filter(p => !p.email);
+        if (!unclaimed.length) return <NotLinkedScreen userEmail={authUser?.email} onSignOut={handleSignOut}/>;
+        return <ClaimScreen people={unclaimed} userEmail={authUser?.email} onClaim={handleClaim} onSignOut={handleSignOut}/>;
+      }
+
+      /* ---- main app ---- */
+      return (
+        <>
+          <div className="min-h-full bg-slate-50 flex flex-col max-w-md mx-auto sm:shadow-xl sm:my-4 sm:rounded-3xl overflow-hidden">
+            <header className="bg-gradient-to-r from-indigo-600 to-violet-600 text-white px-4 pt-6 pb-5 safe-top shadow-sm">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="text-xs opacity-80 flex items-center gap-1.5">
+                    Khorcha Split
+                    <span className="inline-flex items-center gap-1 bg-white/20 px-1.5 py-0.5 rounded-full text-[10px]">
+                      <Icon d={Icons.Cloud} className="w-2.5 h-2.5"/> Cloud
+                    </span>
+                  </div>
+                  <h1 className="text-xl font-bold">
+                    {tab==="home"    && "Dashboard"}
+                    {tab==="add"     && (editingExpense ? "Edit Entry" : "New Entry")}
+                    {tab==="history" && "History"}
+                    {tab==="profile" && "Profile"}
+                    {tab==="more"    && "Settings"}
+                  </h1>
+                </div>
+                <div className="text-2xl">🍴</div>
+              </div>
+            </header>
+
+            <main className="flex-1 overflow-y-auto scroll-area pb-24">
+              {tab==="home"    && <Dashboard data={data} identity={identity}/>}
+              {tab==="add"     && (
+                <div className="p-4">
+                  <div className="bg-white rounded-2xl p-4 shadow-sm">
+                    <ExpenseForm data={data} setData={setData} editing={editingExpense}
+                      defaultPayerId={identity}
+                      onClose={() => { setEditingExpense(null); setTab("home"); }}/>
+                  </div>
+                </div>
+              )}
+              {tab==="history" && <History data={data} setData={setData} setEditingExpense={setEditingExpense} setTab={setTab}/>}
+              {tab==="profile" && <Profile data={data} setData={setData} identity={identity}/>}
+              {tab==="more"    && <MoreTab data={data} setData={setData} config={config}
+                authUser={authUser} onSignOut={handleSignOut} onReconnect={handleReconnect}
+                syncing={syncing} onSync={syncNow}/>}
+            </main>
+
+            <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 safe-bottom z-30">
+              <div className="max-w-md mx-auto grid grid-cols-5 relative">
+                <NavBtn active={tab==="home"}    icon={Icons.Home}     label="Home"    onClick={() => setTab("home")}/>
+                <NavBtn active={tab==="history"} icon={Icons.List}     label="History" onClick={() => setTab("history")}/>
+                <div className="grid place-items-center">
+                  <button onClick={() => { setEditingExpense(null); setTab("add"); }}
+                    className="w-14 h-14 -mt-6 rounded-full bg-indigo-600 text-white shadow-lg grid place-items-center active:scale-95 transition ring-4 ring-white">
+                    <Icon d={Icons.Plus} className="w-7 h-7"/>
+                  </button>
+                </div>
+                <NavBtn active={tab==="profile"} icon={Icons.User}     label="Profile" onClick={() => setTab("profile")}/>
+                <NavBtn active={tab==="more"}    icon={Icons.Settings} label="More"    onClick={() => setTab("more")}/>
+              </div>
+            </nav>
+          </div>
+        </>
+      );
+    }
+
+    function NavBtn({ active, icon, label, onClick }) {
+      return (
+        <button onClick={onClick} className={`py-3 flex flex-col items-center gap-0.5 ${active ? "text-indigo-600" : "text-slate-400"}`}>
+          <Icon d={icon} className="w-5 h-5"/>
+          <span className="text-[10px] font-medium">{label}</span>
+        </button>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<ToastProvider><App/></ToastProvider>);
+  </script>
+</body>
+</html>

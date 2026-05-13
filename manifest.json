@@ -1,0 +1,19 @@
+{
+  "name": "Khorcha Split — Group Meal Expense Tracker",
+  "short_name": "Khorcha Split",
+  "description": "Track shared meal expenses with colleagues. See who owes whom at a glance.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "categories": ["finance", "productivity", "lifestyle"],
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
