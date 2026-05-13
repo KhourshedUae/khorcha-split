@@ -63,12 +63,15 @@
       expenses: [],
       settings: { currency: "AED", currencySymbol: "AED" },
     };
-    const defaultConfig = { useSupabase: false, supabaseUrl: "", supabaseKey: "" };
+    // ── Hardcoded Supabase credentials (no setup screen needed) ──
+    const SUPABASE_URL = "https://uytnmuszevyzaexbtqce.supabase.co";
+    const SUPABASE_KEY = "sb_publishable_xa4Cmx8m-PTWk5LoqI2a6A_LKWiF4fb";
+    const defaultConfig = { useSupabase: true, supabaseUrl: SUPABASE_URL, supabaseKey: SUPABASE_KEY };
 
     function loadLocal()  { try { const r = localStorage.getItem(STORAGE_KEY);  return r ? { ...defaultData, ...JSON.parse(r) } : defaultData; } catch { return defaultData; } }
     function saveLocal(d) { localStorage.setItem(STORAGE_KEY, JSON.stringify(d)); }
-    function loadConfig() { try { const r = localStorage.getItem(CONFIG_KEY);   return r ? { ...defaultConfig, ...JSON.parse(r) } : defaultConfig; } catch { return defaultConfig; } }
-    function saveConfig(c){ localStorage.setItem(CONFIG_KEY, JSON.stringify(c)); }
+    function loadConfig() { return defaultConfig; }
+    function saveConfig(c){ /* credentials are hardcoded */ }
 
     /* ============ Supabase client ============ */
     let _sbClient = null;
